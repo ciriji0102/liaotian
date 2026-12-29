@@ -81,15 +81,22 @@ function encLen(n){const o=[];do{let b=n%128;n=Math.floor(n/128);if(n>0)b|=128;o
 function encStr(s){const b=new TextEncoder().encode(s);return [(b.length>>8)&255,b.length&255,...b]}
 function packet(type,body){return new Uint8Array([type,...encLen(body.length),...body])}
 class MiniMQTT{
-  constructor(urls,onMsg,onState){this.urls=urls;this.onMsg=onMsg;this.onState=onState;this.idx=0;this.buf=new Uint8Array(0);this.connected=false;this.topic=null;this.stopped=false}
+  // 同时连接多个 broker：两人即使各自只能连上其中一个，
+  // 发送方会向所有已连接 broker 发布，接收方订阅所有 broker，消息必然在某个共同 broker 相遇。
+  constructor(urls,onMsg,onState){this.urls=urls;this.onMsg=onMsg;this.onState=onState;this.topic=null;this.stopped=false;this.clients=[]}
+  get connected(){return this.clients.some(c=>c.connected)}
   connect(topic){
     this.topic=topic;
-    const url=this.urls[this.idx%this.urls.length];
-    this.onState("connecting",url);
+    this.clients=this.urls.map(url=>({url:url,ws:null,buf:new Uint8Array(0),connected:false,ping:null,retryTimer:null,failTimer:null}));
+    this.clients.forEach(c=>this.connectOne(c));
+  }
+  connectOne(c){
+    if(this.stopped)return;
+    if(!this.connected)this.onState("connecting",c.url);
     let ws;
-    try{ws=new WebSocket(url,"mqtt")}catch(e){this.retry();return}
-    ws.binaryType="arraybuffer";this.ws=ws;
-    const failTimer=setTimeout(()=>{if(!this.connected){try{ws.close()}catch(e){}}},8000);
+    try{ws=new WebSocket(c.url,"mqtt")}catch(e){this.retryOne(c);return}
+    ws.binaryType="arraybuffer";c.ws=ws;
+    c.failTimer=setTimeout(()=>{if(!c.connected){try{ws.close()}catch(e){}}},8000);
     ws.onopen=()=>{
       const cid="momo-"+Math.random().toString(36).slice(2,12);
       const body=[...encStr("MQTT"),4,2,0,60,...encStr(cid)];
@@ -97,28 +104,37 @@ class MiniMQTT{
     };
     ws.onmessage=(ev)=>{
       const data=new Uint8Array(ev.data);
-      const merged=new Uint8Array(this.buf.length+data.length);
-      merged.set(this.buf);merged.set(data,this.buf.length);this.buf=merged;
-      this.parse(failTimer);
+      const merged=new Uint8Array(c.buf.length+data.length);
+      merged.set(c.buf);merged.set(data,c.buf.length);c.buf=merged;
+      this.parse(c);
     };
-    ws.onclose=()=>{clearTimeout(failTimer);this.connected=false;clearInterval(this._ping);this.onState("closed",url);this.retry()};
+    ws.onclose=()=>{
+      clearTimeout(c.failTimer);clearInterval(c.ping);
+      const wasConnected=c.connected;c.connected=false;
+      if(wasConnected&&!this.connected)this.onState("closed",c.url);
+      this.retryOne(c);
+    };
     ws.onerror=()=>{try{ws.close()}catch(e){}};
   }
-  retry(){if(this.stopped)return;this.idx++;clearTimeout(this._rt);this._rt=setTimeout(()=>this.connect(this.topic),1500)}
-  parse(failTimer){
-    while(this.buf.length>=2){
+  retryOne(c){if(this.stopped)return;clearTimeout(c.retryTimer);c.retryTimer=setTimeout(()=>this.connectOne(c),2000+Math.random()*2000)}
+  parse(c){
+    while(c.buf.length>=2){
       let mult=1,len=0,pos=1,digit;
-      do{if(pos>=this.buf.length)return;digit=this.buf[pos++];len+=(digit&127)*mult;mult*=128}while(digit&128);
-      if(this.buf.length<pos+len)return;
-      const type=this.buf[0]>>4;
-      const body=this.buf.slice(pos,pos+len);
-      this.buf=this.buf.slice(pos+len);
+      do{if(pos>=c.buf.length)return;digit=c.buf[pos++];len+=(digit&127)*mult;mult*=128}while(digit&128);
+      if(c.buf.length<pos+len)return;
+      const type=c.buf[0]>>4;
+      const body=c.buf.slice(pos,pos+len);
+      c.buf=c.buf.slice(pos+len);
       if(type===2){
-        if(body[1]!==0){try{this.ws.close()}catch(e){}return}
-        clearTimeout(failTimer);this.connected=true;this.onState("connected");
-        this.ws.send(packet(0x82,[0,1,...encStr(this.topic),0]));
-        clearInterval(this._ping);
-        this._ping=setInterval(()=>{if(this.connected)this.ws.send(new Uint8Array([0xc0,0]))},25000);
+        if(body[1]!==0){try{c.ws.close()}catch(e){}return}
+        clearTimeout(c.failTimer);
+        const first=!this.connected;
+        c.connected=true;
+        c.ws.send(packet(0x82,[0,1,...encStr(this.topic),0]));
+        clearInterval(c.ping);
+        c.ping=setInterval(()=>{if(c.connected)try{c.ws.send(new Uint8Array([0xc0,0]))}catch(e){}},25000);
+        if(first)this.onState("connected",c.url);
+        else this.onState("connected-more",c.url);
       }else if(type===3){
         const tlen=(body[0]<<8)|body[1];
         const payload=new TextDecoder().decode(body.slice(2+tlen));
@@ -127,10 +143,15 @@ class MiniMQTT{
     }
   }
   publish(obj){
-    if(!this.connected)return false;
-    const body=[...encStr(this.topic),...new TextEncoder().encode(JSON.stringify(obj))];
-    this.ws.send(packet(0x30,body));
-    return true;
+    let sent=false;
+    for(const c of this.clients){
+      if(!c.connected)continue;
+      try{
+        const body=[...encStr(this.topic),...new TextEncoder().encode(JSON.stringify(obj))];
+        c.ws.send(packet(0x30,body));sent=true;
+      }catch(e){}
+    }
+    return sent;
   }
 }
 async function hashRoom(room){
@@ -150,7 +171,8 @@ async function hashRoom(room){
 const $=id=>document.getElementById(id);
 const myId="u"+Math.random().toString(36).slice(2,10);
 let myName="",mqtt=null,peers={},roomKey="",outbox=[];
-const seenIds=new Set();
+const seenIds=new Set();const seenSignalIds=new Set();
+function markSeen(set,id){if(!id)return false;if(set.has(id))return true;set.add(id);if(set.size>2000){const it=set.values();for(let i=0;i<1000;i++)set.delete(it.next().value)}return false}
 function sysMsg(t){const d=document.createElement("div");d.className="sys";d.textContent=t;$("list").appendChild(d);scrollDown()}
 function scrollDown(){$("list").scrollTop=$("list").scrollHeight}
 function addMsg(name,text,me){
@@ -180,10 +202,10 @@ $("joinBtn").onclick=async()=>{
   sysMsg("正在进入房间…");
 };
 function onState(state){
-  if(state==="connected"){
+  if(state==="connected"||state==="connected-more"){
     setStatus("已连接 ✓",true);
     $("text").disabled=false;$("sendBtn").disabled=false;$("callBtn").disabled=false;
-    sysMsg("已进入房间，等对方进来就可以聊啦");
+    if(state==="connected")sysMsg("已进入房间，等对方进来就可以聊啦");
     flushOutbox();
     sendPresence();
     clearInterval(window._pres);
@@ -206,12 +228,12 @@ function onMessage(m){
     return;
   }
   if(m.type==="chat"){
-    if(seenIds.has(m.id))return;seenIds.add(m.id);
+    if(markSeen(seenIds,m.id))return;
     addMsg(m.name||"对方",m.text,false);
     saveHistory({name:m.name||"对方",text:m.text,me:false,ts:m.ts||Date.now()});
     return;
   }
-  if(m.type==="signal")handleSignal(m);
+  if(m.type==="signal"){if(markSeen(seenSignalIds,m.id))return;handleSignal(m)}
 }
 function sendChat(){
   const t=$("text").value.trim();if(!t)return;
@@ -262,7 +284,7 @@ const RTC_CONFIG={iceServers:[
   {urls:"stun:stun.cloudflare.com:3478"}
 ]};
 let pc=null,localStream=null,pendingOffer=null,iceQueue=[],callTimer=null,callStart=0;
-function signal(kind,data){if(mqtt)mqtt.publish({type:"signal",kind:kind,from:myId,name:myName,data:data})}
+function signal(kind,data){if(mqtt)mqtt.publish({type:"signal",id:myId+"-sig-"+Date.now()+"-"+Math.random().toString(36).slice(2,8),kind:kind,from:myId,name:myName,data:data})}
 function showCall(t,showAnswer){$("callbar").classList.add("show");$("callState").textContent=t;$("answerBtn").style.display=showAnswer?"":"none"}
 function hideCall(){$("callbar").classList.remove("show");clearInterval(callTimer)}
 async function getMic(){
