@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>小房间聊天</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f3f0ea;color:#222;height:100dvh;display:flex;flex-direction:column}
+header{background:#fff;padding:12px 16px;border-bottom:1px solid #e5ded2;display:flex;align-items:center;gap:10px}
+header h1{font-size:17px;margin:0;flex:1}
+#status{font-size:12px;color:#888}
+#status.ok{color:#1a9e54}
+main{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:78%;padding:9px 13px;border-radius:16px;line-height:1.45;word-break:break-word;font-size:15px}
+.msg .who{font-size:11px;color:#999;margin-bottom:2px}
+.msg.me{align-self:flex-end;background:#95ec69;border-bottom-right-radius:4px}
+.msg.peer{align-self:flex-start;background:#fff;border-bottom-left-radius:4px}
+.sys{align-self:center;font-size:12px;color:#999;background:#e9e4d8;padding:3px 10px;border-radius:99px}
+footer{background:#fff;border-top:1px solid #e5ded2;padding:10px;display:flex;gap:8px;align-items:center}
+footer input{flex:1;border:1px solid #ddd;border-radius:99px;padding:11px 15px;font-size:16px;outline:none;min-width:0}
+button{border:none;border-radius:99px;padding:11px 18px;font-size:15px;cursor:pointer;background:#07c160;color:#fff;white-space:nowrap}
+button:disabled{background:#ccc}
+button.ghost{background:#f0ece3;color:#333}
+#join{position:fixed;inset:0;background:#f3f0ea;display:flex;align-items:center;justify-content:center;padding:20px;z-index:10}
+.card{background:#fff;border-radius:20px;padding:26px 22px;width:100%;max-width:380px;box-shadow:0 8px 30px rgba(0,0,0,.08)}
+.card h2{margin:0 0 6px;font-size:20px}
+.card p{color:#888;font-size:13px;line-height:1.6;margin:0 0 16px}
+.card label{font-size:13px;color:#666;display:block;margin:12px 0 5px}
+.card input{width:100%;border:1px solid #ddd;border-radius:12px;padding:12px;font-size:16px;outline:none}
+.card .row{display:flex;gap:8px;margin-top:18px}
+.card .row button{flex:1}
+.warn{font-size:12px;color:#b07d2b;background:#fdf6e3;border-radius:10px;padding:9px 11px;margin-top:16px;line-height:1.6}
+#callbar{display:none;background:#222;color:#fff;padding:10px 16px;align-items:center;gap:10px;font-size:14px}
+#callbar.show{display:flex}
+#callbar span{flex:1}
+#hangupBtn{background:#e64545}
+#answerBtn{background:#07c160;display:none}
+</style>
+</head>
+<body>
+<div id="join">
+  <div class="card">
+    <h2>小房间聊天 💬</h2>
+    <p>不用下载、不用注册。两个人输入<b>同一个房间暗号</b>，就能聊天和语音通话。暗号越长越安全，建议用一句话。</p>
+    <label>你的昵称</label>
+    <input id="nick" placeholder="比如：墨墨" maxlength="20">
+    <label>房间暗号（两个人要一样）</label>
+    <input id="room" placeholder="比如：我们的小秘密2026" maxlength="64">
+    <div class="row">
+      <button class="ghost" id="genBtn" type="button">随机生成暗号</button>
+      <button id="joinBtn" type="button">进入房间</button>
+    </div>
+    <div class="warn">⚠️ 这是公共通道，消息不是端到端加密。日常聊天没问题，但不要发密码、证件、银行卡等敏感信息。语音通话需要用 HTTPS 链接打开（直接打开文件可能用不了麦克风）。</div>
+  </div>
+</div>
+<header>
+  <h1>小房间</h1>
+  <span id="status">未连接</span>
+  <button id="callBtn" class="ghost" disabled>📞 语音通话</button>
+</header>
+<div id="callbar">
+  <span id="callState">通话中…</span>
+  <button id="answerBtn">接听</button>
+  <button id="hangupBtn">挂断</button>
+</div>
+<main id="list"></main>
+<footer>
+  <input id="text" placeholder="输入消息…" disabled>
+  <button id="sendBtn" disabled>发送</button>
+</footer>
+<audio id="remoteAudio" autoplay></audio>
+<script>
+"use strict";
+const BROKERS=[
+  "wss://broker-cn.emqx.io:8084/mqtt",
+  "wss://broker.emqx.io:8084/mqtt",
+  "wss://broker.hivemq.com:8884/mqtt"
+];
+function encLen(n){const o=[];do{let b=n%128;n=Math.floor(n/128);if(n>0)b|=128;o.push(b)}while(n>0);return o}
+function encStr(s){const b=new TextEncoder().encode(s);return [(b.length>>8)&255,b.length&255,...b]}
+function packet(type,body){return new Uint8Array([type,...encLen(body.length),...body])}
+class MiniMQTT{
+  constructor(urls,onMsg,onState){this.urls=urls;this.onMsg=onMsg;this.onState=onState;this.idx=0;this.buf=new Uint8Array(0);this.connected=false;this.topic=null;this.stopped=false}
+  connect(topic){
+    this.topic=topic;
+    const url=this.urls[this.idx%this.urls.length];
+    this.onState("connecting",url);
+    let ws;
+    try{ws=new WebSocket(url,"mqtt")}catch(e){this.retry();return}
+    ws.binaryType="arraybuffer";this.ws=ws;
+    const failTimer=setTimeout(()=>{if(!this.connected){try{ws.close()}catch(e){}}},8000);
+    ws.onopen=()=>{
+      const cid="momo-"+Math.random().toString(36).slice(2,12);
+      const body=[...encStr("MQTT"),4,2,0,60,...encStr(cid)];
+      ws.send(packet(0x10,body));
+    };
+    ws.onmessage=(ev)=>{
+      const data=new Uint8Array(ev.data);
+      const merged=new Uint8Array(this.buf.length+data.length);
+      merged.set(this.buf);merged.set(data,this.buf.length);this.buf=merged;
+      this.parse(failTimer);
+    };
+    ws.onclose=()=>{clearTimeout(failTimer);this.connected=false;clearInterval(this._ping);this.onState("closed",url);this.retry()};
+    ws.onerror=()=>{try{ws.close()}catch(e){}};
+  }
+  retry(){if(this.stopped)return;this.idx++;clearTimeout(this._rt);this._rt=setTimeout(()=>this.connect(this.topic),1500)}
+  parse(failTimer){
+    while(this.buf.length>=2){
+      let mult=1,len=0,pos=1,digit;
+      do{if(pos>=this.buf.length)return;digit=this.buf[pos++];len+=(digit&127)*mult;mult*=128}while(digit&128);
+      if(this.buf.length<pos+len)return;
+      const type=this.buf[0]>>4;
+      const body=this.buf.slice(pos,pos+len);
+      this.buf=this.buf.slice(pos+len);
+      if(type===2){
+        if(body[1]!==0){try{this.ws.close()}catch(e){}return}
+        clearTimeout(failTimer);this.connected=true;this.onState("connected");
+        this.ws.send(packet(0x82,[0,1,...encStr(this.topic),0]));
+        clearInterval(this._ping);
+        this._ping=setInterval(()=>{if(this.connected)this.ws.send(new Uint8Array([0xc0,0]))},25000);
+      }else if(type===3){
+        const tlen=(body[0]<<8)|body[1];
+        const payload=new TextDecoder().decode(body.slice(2+tlen));
+        try{this.onMsg(JSON.parse(payload))}catch(e){}
+      }
+    }
+  }
+  publish(obj){
+    if(!this.connected)return false;
+    const body=[...encStr(this.topic),...new TextEncoder().encode(JSON.stringify(obj))];
+    this.ws.send(packet(0x30,body));
+    return true;
+  }
+}
+async function hashRoom(room){
+  const s="momo-room-v1::"+room;
+  if(window.crypto&&crypto.subtle){
+    try{
+      const h=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s));
+      return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,"0")).join("").slice(0,40);
+    }catch(e){}
+  }
+  let h1=0xdeadbeef,h2=0x41c6ce57;
+  for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}
+  h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);
+  h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);
+  return (h2>>>0).toString(16).padStart(8,"0")+(h1>>>0).toString(16).padStart(8,"0")+s.length.toString(16);
+}
+const $=id=>document.getElementById(id);
+const myId="u"+Math.random().toString(36).slice(2,10);
+let myName="",mqtt=null,peers={},roomKey="",outbox=[];
+const seenIds=new Set();
+function sysMsg(t){const d=document.createElement("div");d.className="sys";d.textContent=t;$("list").appendChild(d);scrollDown()}
+function scrollDown(){$("list").scrollTop=$("list").scrollHeight}
+function addMsg(name,text,me){
+  const d=document.createElement("div");d.className="msg "+(me?"me":"peer");
+  const w=document.createElement("div");w.className="who";w.textContent=name;
+  const b=document.createElement("div");b.textContent=text;
+  d.appendChild(w);d.appendChild(b);$("list").appendChild(d);scrollDown();
+}
+function setStatus(t,ok){$("status").textContent=t;$("status").className=ok?"ok":""}
+$("genBtn").onclick=()=>{
+  const words=["月亮","奶茶","小猫","星星","橘子","云朵","海边","雪糕","风筝","布丁"];
+  const w=()=>words[Math.floor(Math.random()*words.length)];
+  $("room").value=w()+w()+Math.floor(1000+Math.random()*9000);
+};
+try{$("nick").value=localStorage.getItem("momo-nick")||"";$("room").value=localStorage.getItem("momo-room")||""}catch(e){}
+$("joinBtn").onclick=async()=>{
+  myName=$("nick").value.trim()||"我";
+  const room=$("room").value.trim();
+  if(room.length<4){alert("暗号至少4个字，长一点更安全");return}
+  try{localStorage.setItem("momo-nick",myName);localStorage.setItem("momo-room",room)}catch(e){}
+  $("join").style.display="none";
+  const hash=await hashRoom(room);
+  roomKey=hash;
+  loadHistory();loadOutbox();
+  mqtt=new MiniMQTT(BROKERS,onMessage,onState);
+  mqtt.connect("momo-chat/v1/"+hash);
+  sysMsg("正在进入房间…");
+};
+function onState(state){
+  if(state==="connected"){
+    setStatus("已连接 ✓",true);
+    $("text").disabled=false;$("sendBtn").disabled=false;$("callBtn").disabled=false;
+    sysMsg("已进入房间，等对方进来就可以聊啦");
+    flushOutbox();
+    sendPresence();
+    clearInterval(window._pres);
+    window._pres=setInterval(sendPresence,8000);
+  }else if(state==="connecting"){
+    setStatus("连接中…",false);
+  }else{
+    setStatus("已断线，可先写消息，联网后自动发送",false);
+    $("text").disabled=false;$("sendBtn").disabled=false;
+    $("callBtn").disabled=true;
+  }
+}
+function sendPresence(){if(mqtt)mqtt.publish({type:"presence",from:myId,name:myName,ts:Date.now()})}
+function onMessage(m){
+  if(!m||m.from===myId)return;
+  if(m.type==="presence"){
+    const isNew=!peers[m.from];
+    peers[m.from]={name:m.name,ts:Date.now()};
+    if(isNew){sysMsg((m.name||"对方")+" 进来了 👋");sendPresence()}
+    return;
+  }
+  if(m.type==="chat"){
+    if(seenIds.has(m.id))return;seenIds.add(m.id);
+    addMsg(m.name||"对方",m.text,false);
+    saveHistory({name:m.name||"对方",text:m.text,me:false,ts:m.ts||Date.now()});
+    return;
+  }
+  if(m.type==="signal")handleSignal(m);
+}
+function sendChat(){
+  const t=$("text").value.trim();if(!t)return;
+  const m={type:"chat",id:myId+Date.now()+Math.random().toString(36).slice(2,6),from:myId,name:myName,text:t,ts:Date.now()};
+  addMsg(myName,t,true);
+  saveHistory({name:myName,text:t,me:true,ts:m.ts});
+  $("text").value="";
+  if(!(mqtt&&mqtt.publish(m))){
+    outbox.push(m);saveOutbox();
+    sysMsg("已保存，联网后自动发送（待发"+outbox.length+"条）");
+  }
+}
+function saveOutbox(){try{localStorage.setItem("momo-outbox-"+roomKey,JSON.stringify(outbox))}catch(e){}}
+function loadOutbox(){try{outbox=JSON.parse(localStorage.getItem("momo-outbox-"+roomKey)||"[]")}catch(e){outbox=[]}
+  if(outbox.length)sysMsg("有"+outbox.length+"条待发消息，联网后自动发送");}
+function flushOutbox(){
+  if(!outbox.length||!mqtt||!mqtt.connected)return;
+  const pending=outbox;outbox=[];
+  let sent=0;
+  for(const m of pending){if(mqtt.publish(m))sent++;else outbox.push(m)}
+  saveOutbox();
+  if(sent)sysMsg("已自动补发"+sent+"条消息 ✓");
+}
+function saveHistory(item){
+  try{
+    const k="momo-history-"+roomKey;
+    const arr=JSON.parse(localStorage.getItem(k)||"[]");
+    arr.push(item);
+    localStorage.setItem(k,JSON.stringify(arr.slice(-300)));
+  }catch(e){}
+}
+function loadHistory(){
+  try{
+    const arr=JSON.parse(localStorage.getItem("momo-history-"+roomKey)||"[]");
+    if(arr.length){sysMsg("— 之前的聊天记录 —");arr.forEach(i=>addMsg(i.name,i.text,i.me))}
+  }catch(e){}
+}
+window.addEventListener("online",()=>sysMsg("网络恢复了，正在重连…"));
+window.addEventListener("offline",()=>sysMsg("网络断了，消息会先保存在本机"));
+if("serviceWorker" in navigator&&location.protocol.indexOf("http")===0){
+  navigator.serviceWorker.register("sw.js").catch(()=>{});
+}
+$("sendBtn").onclick=sendChat;
+$("text").addEventListener("keydown",e=>{if(e.key==="Enter")sendChat()});
+const RTC_CONFIG={iceServers:[
+  {urls:"stun:stun.miwifi.com:3478"},
+  {urls:"stun:stun.l.google.com:19302"},
+  {urls:"stun:stun.cloudflare.com:3478"}
+]};
+let pc=null,localStream=null,pendingOffer=null,iceQueue=[],callTimer=null,callStart=0;
+function signal(kind,data){if(mqtt)mqtt.publish({type:"signal",kind:kind,from:myId,name:myName,data:data})}
+function showCall(t,showAnswer){$("callbar").classList.add("show");$("callState").textContent=t;$("answerBtn").style.display=showAnswer?"":"none"}
+function hideCall(){$("callbar").classList.remove("show");clearInterval(callTimer)}
+async function getMic(){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("当前打开方式用不了麦克风，请用 HTTPS 链接打开这个页面");
+  return navigator.mediaDevices.getUserMedia({audio:true,video:false});
+}
+function newPC(){
+  const p=new RTCPeerConnection(RTC_CONFIG);
+  p.onicecandidate=e=>{if(e.candidate)signal("ice",e.candidate.toJSON())};
+  p.ontrack=e=>{$("remoteAudio").srcObject=e.streams[0];$("remoteAudio").play().catch(()=>{})};
+  p.onconnectionstatechange=()=>{
+    if(p.connectionState==="connected"){
+      callStart=Date.now();clearInterval(callTimer);
+      callTimer=setInterval(()=>{
+        const s=Math.floor((Date.now()-callStart)/1000);
+        $("callState").textContent="通话中 "+String(Math.floor(s/60)).padStart(2,"0")+":"+String(s%60).padStart(2,"0");
+      },1000);
+    }else if(["failed","disconnected","closed"].indexOf(p.connectionState)>=0){
+      if(pc===p){sysMsg("通话已断开（网络原因可能连不上，可重试）");endCall(false)}
+    }
+  };
+  return p;
+}
+async function flushIce(){for(const c of iceQueue){try{await pc.addIceCandidate(c)}catch(e){}}iceQueue=[]}
+$("callBtn").onclick=async()=>{
+  try{
+    showCall("正在呼叫…",false);
+    localStream=await getMic();
+    pc=newPC();
+    localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+    const offer=await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    signal("offer",{sdp:offer.sdp,type:offer.type});
+    sysMsg("已发起语音通话，等对方接听");
+  }catch(e){hideCall();alert("打不了电话："+e.message)}
+};
+$("answerBtn").onclick=async()=>{
+  if(!pendingOffer)return;
+  try{
+    showCall("连接中…",false);
+    localStream=await getMic();
+    pc=newPC();
+    localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+    await pc.setRemoteDescription(new RTCSessionDescription(pendingOffer));
+    await flushIce();
+    const answer=await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    signal("answer",{sdp:answer.sdp,type:answer.type});
+    pendingOffer=null;
+  }catch(e){hideCall();pendingOffer=null;alert("接听失败："+e.message)}
+};
+$("hangupBtn").onclick=()=>{signal("bye",null);endCall(true)};
+function endCall(notify){
+  if(pc){try{pc.close()}catch(e){}pc=null}
+  if(localStream){localStream.getTracks().forEach(t=>t.stop());localStream=null}
+  pendingOffer=null;iceQueue=[];
+  $("remoteAudio").srcObject=null;
+  hideCall();
+  if(notify)sysMsg("通话结束");
+}
+async function handleSignal(m){
+  if(m.kind==="offer"){
+    if(pc){signal("busy",null);return}
+    pendingOffer=m.data;
+    showCall((m.name||"对方")+" 打来语音电话…",true);
+    sysMsg((m.name||"对方")+" 打来语音电话，点接听");
+  }else if(m.kind==="answer"){
+    if(pc&&pc.signalingState!=="stable"){
+      try{await pc.setRemoteDescription(new RTCSessionDescription(m.data));await flushIce();showCall("连接中…",false)}catch(e){}
+    }
+  }else if(m.kind==="ice"){
+    if(pc&&pc.remoteDescription){try{await pc.addIceCandidate(m.data)}catch(e){}}
+    else iceQueue.push(m.data);
+  }else if(m.kind==="bye"){
+    sysMsg("对方挂断了");endCall(false);
+  }else if(m.kind==="busy"){
+    sysMsg("对方正在通话中");endCall(false);
+  }
+}
+</script>
+</body>
+</html>
